@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import {
+  DEFAULT_COMMIT_TYPES,
   GitOpsError,
+  buildBranchMatrix,
   parseAllowedTypes,
   parseAuthorAssociations,
-  validateBranchName,
 } from "./gitops.mjs";
 import {
   ActionRuntimeError,
@@ -17,6 +18,7 @@ import {
 import { runIssueMode, runPrCloseMode, runPrValidateMode, runReleaseMode } from "./handlers.mjs";
 
 const VALID_MODES = new Set(["auto", "issue", "pr-validate", "pr-close", "release"]);
+const DEFAULT_DEV_PREFIXES_CSV = DEFAULT_COMMIT_TYPES.map((t) => `${t}/`).join(",");
 
 function resolveMode(requestedMode, eventName, event) {
   if (requestedMode !== "auto") return requestedMode;
@@ -57,17 +59,34 @@ async function run() {
     console.log(`::add-mask::${token}`);
   }
 
-  const baseBranch = validateBranchName(getInput("base-branch", "dev"), "base-branch");
-  const releaseBranch = validateBranchName(getInput("release-branch", "main"), "release-branch");
-  if (baseBranch === releaseBranch) {
-    throw new ActionRuntimeError("'base-branch' and 'release-branch' must be different branches.");
-  }
+  const rawAllowedTypes = getInput("allowed-types", "");
+  const allowedTypes = parseAllowedTypes(rawAllowedTypes);
+  const rawDevPrefixes = getInput("dev-allowed-prefixes", "");
+  const effectiveDevPrefixes =
+    !rawDevPrefixes || (rawAllowedTypes && rawDevPrefixes === DEFAULT_DEV_PREFIXES_CSV)
+      ? ""
+      : rawDevPrefixes;
+
+  const branchMatrix = buildBranchMatrix({
+    mainBranch: getInput("main-branch", "main"),
+    devBranch: getInput("dev-branch", "dev"),
+    hotfixBranch: getInput("hotfix-branch", "hotfix"),
+    mainAllowedSources: getInput("main-allowed-sources", ""),
+    devAllowedSources: getInput("dev-allowed-sources", ""),
+    devAllowedPrefixes: effectiveDevPrefixes,
+    hotfixAllowedPrefixes: getInput("hotfix-allowed-prefixes", ""),
+    devAllowedBots: getInput("dev-allowed-bots", ""),
+    branchMatrixJson: getInput("branch-matrix", ""),
+    allowedTypes,
+  });
 
   const config = {
-    baseBranch,
-    releaseBranch,
+    mainBranch: branchMatrix.mainBranch,
+    devBranch: branchMatrix.devBranch,
+    hotfixBranch: branchMatrix.hotfixBranch,
+    branchMatrix,
+    allowedTypes,
     syncFloatingTags: parseBoolean("sync-floating-tags", getInput("sync-floating-tags", "true")),
-    allowedTypes: parseAllowedTypes(getInput("allowed-types", "")),
     branchAuthorAssociations: parseAuthorAssociations(
       getInput("branch-author-associations", "OWNER,MEMBER,COLLABORATOR")
     ),

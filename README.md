@@ -7,11 +7,15 @@ Zero-dependency **Node 24** GitHub Action to enforce a clean, deterministic **1 
 1. **Issue Title Enforcement & Automatic Branching (`issues`):**
    - Validates that every Issue starts with a Conventional Commit prefix (e.g., `chore: update md files`, `feat: add rate limiter`) or a release prefix (`release: v1.0.0`).
    - Automatically provisions a dedicated `<type>/<slug>` branch checked out from `dev` and links it to the Issue's **Development** sidebar.
-2. **Pull Request Governance, Auto-Description, & Auto-Close (`pull_request` / `pull_request_target`):**
+2. **Pull Request Governance, Branch Topology, Auto-Description, & Auto-Close (`pull_request` / `pull_request_target`):**
+   - **Configurable Branch Topology (with sensible defaults):**
+     - `main` (`main-branch`) only accepts PRs from `dev`, `development`, `hotfix`, or `release` (`main-allowed-sources`, same repository).
+     - `hotfix` (`hotfix-branch`) only accepts PRs from `fix/*` branches (`hotfix-allowed-prefixes`).
+     - `dev` / `development` (`dev-branch`, where `development` is automatically recognized as an optional alias of `dev`) only accepts PRs from Conventional Commit branches (`feat/*`, `fix/*`, `chore/*`, `docs/*`, etc. via `dev-allowed-prefixes`), `main` for special back-merge cases (`dev-allowed-sources`), and verified GitHub App bots (`dependabot[bot]:dependabot/`, `renovate[bot]:renovate/`, `step-security-bot[bot]:stepsecurity/` via `dev-allowed-bots`).
    - Enforces **1 Pull Request = 1 Issue** with character-for-character matching titles.
-   - Automatically populates and keeps the PR description synchronized in `issues:` + `commits:` (`<7-char-sha>`) format even when the PR description is left blank!
-   - Enforces `dev` → `main` release rules: PR title must be `release: v<version>`, must include concise `release notes:`, must be **strictly higher** than the latest existing release tag (otherwise blocks the PR and asks to rename it), and must include `BREAKING CHANGE:` whenever incrementing the **major** version.
-   - Automatically closes the linked Issue when a PR merges into `dev` or `main`.
+   - Automatically populates and keeps the PR description synchronized in `issues:` + `commits:` (`<7-char-sha>`) format (placed below release notes on `release: v<version>` PRs).
+   - Enforces `main` release rules: PR title must be `release: v<version>`, must include concise release notes, must be **strictly higher** than the latest existing release tag (otherwise blocks the PR and asks to rename it), and must include `BREAKING CHANGE:` whenever incrementing the **major** version.
+   - Automatically closes the linked Issue when a PR merges.
 3. **Deterministic Tagging & GitHub Release Publishing (`push` on `main`):**
    - Verifies HEAD on `main` is a real merge commit (`Create a merge commit`, not squash/rebase) named `release: v<version>` and strictly higher than existing releases.
    - Publishes Git tag `v<version>`, generates categorized Markdown release notes (combining the PR's short summary with Conventional Commits sections), and syncs floating **`v<major>`** and **`v<major>.<minor>`** tags.
@@ -128,7 +132,27 @@ jobs:
         uses: mnrendra/eggy-gitops@v1
 ```
 
-> **Tip (Verified GitHub App Signatures):** Pair with [`mnrendra/eggy-token-setup`](https://github.com/mnrendra/eggy-token-setup) and pass `github-token: ${{ steps.eggy.outputs.token }}` to mint branches, tags, and releases under a Verified GitHub App identity with zero stored secrets.
+> **Tip (GitHub App Identity via OIDC):** Pair **`issue.yml`** and **`release.yml`** with [`mnrendra/eggy-token-setup`](https://github.com/mnrendra/eggy-token-setup) (`permissions: id-token: write`) and pass `github-token: ${{ steps.eggy.outputs.token }}` to mint branches, tags, and releases under a GitHub App identity with zero stored secrets (and allow release tags to trigger downstream workflows). Keep **`pr.yml` (`validate`)** on the default `${{ github.token }}` because `pull_request` jobs run on `@refs/pull/<n>/merge` (intentionally rejected by `eggy-token-broker`, and fork PRs do not receive `id-token: write`).
+>
+> Example `.github/eggy-token-policy.json` on your default branch (`main`):
+> ```json
+> {
+>   "policies": [
+>     {
+>       "workflow": "issue.yml",
+>       "branch": "main",
+>       "events": ["issues"],
+>       "permissions": { "contents": "write", "issues": "write" }
+>     },
+>     {
+>       "workflow": "release.yml",
+>       "branch": "main",
+>       "events": ["push"],
+>       "permissions": { "contents": "write" }
+>     }
+>   ]
+> }
+> ```
 
 ### 3. Recommended Repository Settings
 
@@ -140,14 +164,43 @@ jobs:
 
 | Input | Default | Description |
 | --- | --- | --- |
+| `main-branch` | `main` | Production branch for `release: v<version>` merge PRs. |
+| `dev-branch` | `dev` | Integration branch for Issue branch creation & work PRs (`development` is automatically accepted as an alias when set to `dev`). |
+| `hotfix-branch` | `hotfix` | Hotfix target branch name (`none` to disable). |
+| `main-allowed-sources` | `dev,development,hotfix,release` | Same-repo branches allowed to open PRs into `main-branch`. |
+| `dev-allowed-sources` | `main` | Exact same-repo branches allowed into `dev-branch` for special back-merges (`none` to disable). |
+| `dev-allowed-prefixes` | `feat/,fix/,security/,perf/,refactor/,docs/,build/,ci/,chore/,test/,style/,revert/` | Work branch prefixes allowed into `dev-branch`. |
+| `hotfix-allowed-prefixes` | `fix/` | Source branch prefixes allowed into `hotfix-branch`. |
+| `dev-allowed-bots` | `dependabot[bot]:dependabot/,renovate[bot]:renovate/,step-security-bot[bot]:stepsecurity/` | Verified GitHub App `[bot]` rules (`actor:prefix/` or `prefix/`) allowed into `dev-branch` (`none` to disable). |
+| `branch-matrix` | `""` | Optional JSON object overriding or adding custom target-branch rules. |
+| `allowed-types` | `feat,fix,security,perf,refactor,docs,build,ci,chore,test,style,revert` | Allowed Conventional Commit prefixes for work issues/PRs. |
+| `sync-floating-tags` | `true` | Sync `v<major>` and `v<major>.<minor>` tags on stable releases. |
+| `branch-author-associations` | `OWNER,MEMBER,COLLABORATOR` | Comma-separated `author_association` values allowed to auto-create in-repo branches on issue creation (or `ALL`). |
 | `mode` | `auto` | `auto`, `issue`, `pr-validate`, `pr-close`, or `release`. |
 | `github-token` | `${{ github.token }}` | Token used for GitHub API calls (masked automatically). |
-| `base-branch` | `dev` | Integration branch for issue branches & work PRs. |
-| `release-branch` | `main` | Production branch for `release: v<version>` merge PRs. |
-| `sync-floating-tags` | `true` | Sync `v<major>` and `v<major>.<minor>` tags on stable releases. |
-| `allowed-types` | `feat,fix,security,perf,refactor,docs,build,ci,chore,test,style,revert` | Allowed Conventional Commit prefixes for work issues/PRs. |
-| `branch-author-associations` | `OWNER,MEMBER,COLLABORATOR` | Comma-separated `author_association` values allowed to auto-create in-repo branches on issue creation (or `ALL`). |
 | `timeout-ms` | `15000` | HTTP timeout (1000–120000 ms). |
+
+### Customizing the Branch Matrix (Advanced)
+
+Override individual inputs or pass `branch-matrix` JSON to define custom target branches:
+
+```yaml
+- uses: mnrendra/eggy-gitops@v1
+  with:
+    main-branch: production
+    dev-branch: staging
+    hotfix-branch: urgent
+    main-allowed-sources: staging,urgent,release
+    dev-allowed-bots: dependabot[bot]:dependabot/,renovate[bot]:renovate/
+    branch-matrix: |
+      {
+        "release": {
+          "kind": "integration",
+          "allowedSources": ["staging"],
+          "allowedPrefixes": ["fix/"]
+        }
+      }
+```
 
 ## Outputs
 

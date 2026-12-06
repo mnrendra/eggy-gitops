@@ -5,7 +5,7 @@ Instructions for AI coding agents working in **eggy-gitops** (a reusable, zero-d
 ## Repository Layout
 
 - `package.json` — Zero-dependency metadata, Node 24 engine constraint, and convenience scripts (`check`, `test`, `test:watch`, `verify`).
-- `action.yml` — Action metadata, inputs (`mode`, `github-token`, `base-branch`, `release-branch`, `sync-floating-tags`, `allowed-types`, `branch-author-associations`, `timeout-ms`), outputs, and `node24` entrypoint.
+- `action.yml` — Action metadata, configurable branch matrix inputs (`main-branch`, `dev-branch`, `hotfix-branch`, `main-allowed-sources`, `dev-allowed-sources`, `dev-allowed-prefixes`, `hotfix-allowed-prefixes`, `dev-allowed-bots`, `branch-matrix`), operational inputs (`allowed-types`, `sync-floating-tags`, `branch-author-associations`, `mode`, `github-token`, `timeout-ms`), outputs, and `node24` entrypoint.
 - `src/gitops.mjs` — Pure SemVer 2.0 parser/comparator, issue/PR title & body validators, and built-in Conventional Commits Markdown changelog generator.
 - `src/github.mjs` — Hardened GitHub REST & GraphQL client (`HTTPS`, `redirect: "error"`, `AbortSignal.timeout`), workflow-command escaping, and `GITHUB_OUTPUT` writer.
 - `src/handlers.mjs` — Mode handlers (`issue`, `pr-validate`, `pr-close`, `release`).

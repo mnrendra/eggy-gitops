@@ -1,11 +1,59 @@
 name: "Eggy GitOps"
-description: "Zero-dependency GitOps governance & release action: enforce 1 Issue = 1 Branch (from dev) = 1 PR, block version regressions, auto-close issues, and publish SemVer tags & releases."
+description: "Zero-dependency GitOps governance & release action: configurable branch matrix, 1 Issue = 1 Branch = 1 PR, trusted bot support, and SemVer releases."
 author: "Muhammad Nur Rendra"
 branding:
   icon: "git-merge"
   color: "green"
 
 inputs:
+  main-branch:
+    description: "Production branch into which release PRs merge via 'release: v<version>'."
+    required: false
+    default: "main"
+  dev-branch:
+    description: "Integration branch from which issue branches are created and into which work PRs squash-merge ('development' is automatically accepted as an alias when set to 'dev')."
+    required: false
+    default: "dev"
+  hotfix-branch:
+    description: "Hotfix target branch name (set to 'none' to disable)."
+    required: false
+    default: "hotfix"
+  main-allowed-sources:
+    description: "Comma-separated same-repo branches allowed to open Pull Requests into 'main-branch'."
+    required: false
+    default: "dev,development,hotfix,release"
+  dev-allowed-sources:
+    description: "Comma-separated exact same-repo branches allowed to open special-case Pull Requests into 'dev-branch' (set to 'none' to disable)."
+    required: false
+    default: "main"
+  dev-allowed-prefixes:
+    description: "Comma-separated source branch prefixes allowed to open work Pull Requests into 'dev-branch' (defaults to '<type>/' for every type in 'allowed-types')."
+    required: false
+    default: "feat/,fix/,security/,perf/,refactor/,docs/,build/,ci/,chore/,test/,style/,revert/"
+  hotfix-allowed-prefixes:
+    description: "Comma-separated source branch prefixes allowed to open Pull Requests into 'hotfix-branch'."
+    required: false
+    default: "fix/"
+  dev-allowed-bots:
+    description: "Comma-separated trusted GitHub Bot rules ('bot-login:branch-prefix/' or 'branch-prefix/') allowed to open Pull Requests into 'dev-branch' (set to 'none' to disable)."
+    required: false
+    default: "dependabot[bot]:dependabot/,renovate[bot]:renovate/,step-security-bot[bot]:stepsecurity/"
+  branch-matrix:
+    description: "Optional JSON object overriding or adding custom target-branch rules."
+    required: false
+    default: ""
+  allowed-types:
+    description: "Comma-separated Conventional Commit types allowed for work issues and PRs."
+    required: false
+    default: "feat,fix,security,perf,refactor,docs,build,ci,chore,test,style,revert"
+  sync-floating-tags:
+    description: "Automatically create/update floating v<major> and v<major>.<minor> tags on stable releases ('true' or 'false')."
+    required: false
+    default: "true"
+  branch-author-associations:
+    description: "Comma-separated author_association values allowed to auto-create repository branches on issue creation (or 'ALL')."
+    required: false
+    default: "OWNER,MEMBER,COLLABORATOR"
   mode:
     description: "Execution mode: 'auto' (detect from event), 'issue', 'pr-validate', 'pr-close', or 'release'."
     required: false
@@ -14,26 +62,6 @@ inputs:
     description: "GitHub token (GITHUB_TOKEN or a GitHub App installation token such as eggy-token-setup)."
     required: false
     default: "${{ github.token }}"
-  base-branch:
-    description: "Integration branch from which issue branches are created and into which work PRs squash-merge."
-    required: false
-    default: "dev"
-  release-branch:
-    description: "Production branch into which the integration branch merges via 'release: v<version>' PRs."
-    required: false
-    default: "main"
-  sync-floating-tags:
-    description: "Automatically create/update floating v<major> and v<major>.<minor> tags on stable releases ('true' or 'false')."
-    required: false
-    default: "true"
-  allowed-types:
-    description: "Comma-separated Conventional Commit types allowed for work issues and PRs."
-    required: false
-    default: "feat,fix,security,perf,refactor,docs,build,ci,chore,test,style,revert"
-  branch-author-associations:
-    description: "Comma-separated author_association values allowed to auto-create repository branches on issue creation (or 'ALL')."
-    required: false
-    default: "OWNER,MEMBER,COLLABORATOR"
   timeout-ms:
     description: "HTTP request timeout in milliseconds (1000-120000)."
     required: false
@@ -43,7 +71,7 @@ outputs:
   mode:
     description: "Resolved execution mode that ran."
   branch:
-    description: "Branch name provisioned from base-branch (in 'issue' mode)."
+    description: "Branch name provisioned from dev-branch (in 'issue' mode)."
   version:
     description: "Published SemVer version without 'v' prefix (in 'release' mode)."
   tag:

@@ -235,17 +235,14 @@ export function stripHtmlComments(text) {
 }
 
 /**
- * Extract linked issue numbers from `Closes/Fixes/Resolves #N` keywords and the
- * `issues:` section without falsely matching PR numbers mentioned in `commits:`
- * or `release notes:`.
+ * Extract linked issue numbers:
+ * 1. If an `issues:` section is present with `#N` entries, it is authoritative
+ *    (so prose like "Fixes #2" inside release notes never pollutes `1 PR = 1 Issue`).
+ * 2. Otherwise, fall back to `Closes/Fixes/Resolves #N` keywords.
  */
 export function extractLinkedIssueNumbers(rawBody) {
   const clean = stripHtmlComments(rawBody);
-  const found = new Set();
-
-  for (const match of clean.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b/gi)) {
-    found.add(Number(match[1]));
-  }
+  const fromIssuesBlock = new Set();
 
   const lines = clean.split(/\r?\n/);
   let inIssuesBlock = false;
@@ -253,7 +250,7 @@ export function extractLinkedIssueNumbers(rawBody) {
     const trimmed = line.trim();
     if (/^issues\s*:/i.test(trimmed)) {
       inIssuesBlock = true;
-      for (const m of trimmed.matchAll(/#(\d+)\b/g)) found.add(Number(m[1]));
+      for (const m of trimmed.matchAll(/#(\d+)\b/g)) fromIssuesBlock.add(Number(m[1]));
       continue;
     }
     if (inIssuesBlock) {
@@ -261,17 +258,29 @@ export function extractLinkedIssueNumbers(rawBody) {
         inIssuesBlock = false;
         continue;
       }
-      for (const m of trimmed.matchAll(/#(\d+)\b/g)) found.add(Number(m[1]));
+      if (trimmed !== "" && !/^[-*]\s/.test(trimmed)) {
+        inIssuesBlock = false;
+        continue;
+      }
+      for (const m of trimmed.matchAll(/#(\d+)\b/g)) fromIssuesBlock.add(Number(m[1]));
     }
   }
 
-  return [...found];
+  if (fromIssuesBlock.size > 0) {
+    return [...fromIssuesBlock];
+  }
+
+  const fromKeywords = new Set();
+  for (const match of clean.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b/gi)) {
+    fromKeywords.add(Number(match[1]));
+  }
+  return [...fromKeywords];
 }
 
 /**
  * Extract human-written short release notes / summary from a PR or merge commit body.
  */
-export function extractReleaseSummary(rawBody) {
+export function extractReleaseSummary(rawBody, { stripBreakingLines = false } = {}) {
   const clean = stripHtmlComments(rawBody);
   const lines = clean.split(/\r?\n/);
   const kept = [];
@@ -281,6 +290,9 @@ export function extractReleaseSummary(rawBody) {
     const trimmed = line.trim();
 
     if (/^\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*(?:#\d+)?\s*$/i.test(trimmed)) {
+      continue;
+    }
+    if (stripBreakingLines && /^BREAKING[ -]CHANGES?\s*:/i.test(trimmed)) {
       continue;
     }
     if (/^(?:issues?|commits?)\s*:/i.test(trimmed)) {
@@ -327,6 +339,46 @@ export function hasBreakingCommit(commits) {
       /^[a-z][a-z0-9-]*(?:\([^)]+\))?!:/m.test(boundedBody(message)) ||
       hasBreakingChangeMarker(message)
   );
+}
+
+function singleLine(text) {
+  return String(text ?? "").replace(/<!--/g, "< !--").replace(/[\r\n]+/g, " ").trim();
+}
+
+/**
+ * Format the canonical PR description:
+ * - Work PRs (`any -> dev`): `issues:` then `commits:` (plus any extra notes).
+ * - Release PRs (`dev -> main`): concise release notes at the top, with
+ *   `issues:` and `commits:` placed below the release notes.
+ */
+export function buildPrDescription({ issue, commits = [], existingBody = "", isRelease = false }) {
+  const metaSections = [];
+
+  if (issue && typeof issue.number === "number" && issue.title) {
+    metaSections.push(`issues:\n- ${singleLine(issue.title)} (#${issue.number})`);
+  }
+
+  const commitLines = (commits || [])
+    .filter((c) => c && typeof c.sha === "string" && c.sha.length >= 7)
+    .map((c) => {
+      const subject = singleLine(String(c.message || "").split(/\r?\n/)[0]) || "commit";
+      return `- ${subject} (${c.sha.slice(0, 7)})`;
+    });
+
+  if (commitLines.length > 0) {
+    metaSections.push(`commits:\n${commitLines.join("\n")}`);
+  }
+
+  const extraNotes = extractReleaseSummary(existingBody);
+  if (!extraNotes) {
+    return metaSections.join("\n\n");
+  }
+
+  if (isRelease) {
+    return [extraNotes, ...metaSections].join("\n\n");
+  }
+
+  return [...metaSections, extraNotes].join("\n\n");
 }
 
 /**

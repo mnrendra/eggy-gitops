@@ -1,4 +1,5 @@
 import {
+  buildPrDescription,
   compareSemver,
   extractLinkedIssueNumbers,
   extractReleaseSummary,
@@ -35,7 +36,7 @@ function renderIssueBranchComment({ branchName, baseBranch, issueTitle, issueNum
     `git checkout ${branchName}`,
     "```",
     "",
-    `When ready, open a Pull Request from \`${branchName}\` → \`${baseBranch}\` with the exact title **\`${issueTitle}\`** and link \`Closes #${issueNumber}\` (Squash & Merge).`,
+    `When ready, open a Pull Request from \`${branchName}\` → \`${baseBranch}\` with the exact title **\`${issueTitle}\`** (Squash & Merge) — \`issues:\` and \`commits:\` in the PR description will be filled automatically.`,
   ].join("\n");
 }
 
@@ -152,7 +153,7 @@ export async function runIssueMode(gh, event, config) {
         `✅ **Release Issue Validated (\`${parsed.tag}\`)**`,
         "",
         `- Open the release Pull Request from \`${config.baseBranch}\` → \`${config.releaseBranch}\` named **\`${parsed.title}\`**: [Create Release PR](${compareUrl})`,
-        `- Link this issue (\`Closes #${issueNumber}\`), include concise release notes, and use **Create a merge commit**.`,
+        "- `issues:` and `commits:` will be populated automatically; include concise release notes and use **Create a merge commit**.",
         ...(latest && parsed.semver.major > latest.major
           ? [`- ⚠️ Major version bump (\`v${latest.version}\` → \`${parsed.tag}\`): include \`BREAKING CHANGE: ...\` in both the PR description and merge commit description.`]
           : []),
@@ -219,6 +220,64 @@ export async function runIssueMode(gh, event, config) {
   console.log(`Created branch '${branchName}' from '${config.baseBranch}' for Issue #${issueNumber}.`);
 }
 
+async function findOpenIssuesByExactTitle(gh, targetTitle, headRef) {
+  const wanted = String(targetTitle ?? "").trim();
+  if (!wanted) return [];
+
+  const matches = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await gh.rest(`/repos/${gh.repository}/issues?state=open&per_page=100&page=${page}`);
+    if (!res.ok || !Array.isArray(res.data)) {
+      throw new ActionRuntimeError(`Failed to search open issues (HTTP ${res.status}).`);
+    }
+    if (res.data.length === 0) break;
+    for (const item of res.data) {
+      if (item?.pull_request) continue;
+      if (String(item?.title || "").trim() === wanted) {
+        matches.push({
+          number: item.number,
+          title: item.title || "",
+          isPullRequest: false,
+        });
+      }
+    }
+    if (res.data.length < 100) break;
+  }
+
+  // If multiple open issues share the exact title, disambiguate via -<issueNumber> suffix on branch if present.
+  if (matches.length > 1 && headRef) {
+    const suffixMatch = String(headRef).match(/-(\d+)$/);
+    if (suffixMatch) {
+      const bySuffix = matches.find((m) => m.number === Number(suffixMatch[1]));
+      if (bySuffix) return [bySuffix];
+    }
+  }
+
+  return matches;
+}
+
+async function fetchPullRequestCommits(gh, prNumber) {
+  const all = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}/commits?per_page=100&page=${page}`);
+    if (!res.ok || !Array.isArray(res.data)) {
+      throw new ActionRuntimeError(`Failed to fetch commits for PR #${prNumber} (HTTP ${res.status}).`);
+    }
+    if (res.data.length === 0) break;
+    for (const item of res.data) {
+      all.push({
+        sha: item.sha || "",
+        message: item.commit?.message || "",
+        parentCount: item.parents?.length ?? 1,
+      });
+    }
+    if (res.data.length < 100) break;
+  }
+
+  const nonMerge = all.filter((c) => c.parentCount <= 1);
+  return nonMerge.length > 0 ? nonMerge : all;
+}
+
 export async function runPrValidateMode(gh, event, config) {
   const pr = event?.pull_request;
   if (!pr || typeof pr.number !== "number") {
@@ -227,38 +286,89 @@ export async function runPrValidateMode(gh, event, config) {
 
   const prNumber = pr.number;
   const prTitle = pr.title || "";
-  const prBody = pr.body || "";
+  let effectivePrBody = pr.body || "";
   const baseRef = pr.base?.ref || "";
   const headRef = pr.head?.ref || "";
   const isSameRepo = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
   const authorLogin = pr.user?.login || "";
 
-  const issueNumbers = extractLinkedIssueNumbers(prBody);
-  const linkedIssues = [];
-  for (const num of issueNumbers) {
-    const res = await gh.rest(`/repos/${gh.repository}/issues/${num}`);
-    if (!res.ok || !res.data) {
-      linkedIssues.push({ number: num, title: "", isPullRequest: false, missing: true });
-      continue;
+  let linkedIssues = [];
+  if (authorLogin !== "dependabot[bot]") {
+    const issueNumbers = extractLinkedIssueNumbers(effectivePrBody);
+    if (issueNumbers.length > 0) {
+      for (const num of issueNumbers) {
+        const res = await gh.rest(`/repos/${gh.repository}/issues/${num}`);
+        if (!res.ok || !res.data) {
+          linkedIssues.push({ number: num, title: "", isPullRequest: false, missing: true });
+          continue;
+        }
+        linkedIssues.push({
+          number: num,
+          title: res.data.title || "",
+          isPullRequest: Boolean(res.data.pull_request),
+        });
+      }
+    } else {
+      linkedIssues = await findOpenIssuesByExactTitle(gh, prTitle, headRef);
     }
-    linkedIssues.push({
-      number: num,
-      title: res.data.title || "",
-      isPullRequest: Boolean(res.data.pull_request),
-    });
-  }
 
-  const missing = linkedIssues.filter((i) => i.missing);
-  if (missing.length > 0) {
-    const msg = `Linked issue(s) not found in ${gh.repository}: ${missing.map((i) => `#${i.number}`).join(", ")}.`;
-    await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Pull Request Blocked**\n\n- ${msg}`);
-    throw new ActionRuntimeError(msg);
+    const missing = linkedIssues.filter((i) => i.missing);
+    if (missing.length > 0) {
+      const msg = `Linked issue(s) not found in ${gh.repository}: ${missing.map((i) => `#${i.number}`).join(", ")}.`;
+      await gh.upsertBotComment(prNumber, PR_GUARD_MARKER, `⛔ **Pull Request Blocked**\n\n- ${msg}`);
+      throw new ActionRuntimeError(msg);
+    }
+
+    // If the PR title was renamed to match a different open Issue, automatically rebind `issues:` to that Issue.
+    if (
+      linkedIssues.length === 1 &&
+      !linkedIssues[0].missing &&
+      !linkedIssues[0].isPullRequest &&
+      String(linkedIssues[0].title || "").trim() !== String(prTitle || "").trim()
+    ) {
+      const rebound = await findOpenIssuesByExactTitle(gh, prTitle, headRef);
+      if (rebound.length === 1) {
+        linkedIssues = rebound;
+      }
+    }
+
+    // Auto-populate / sync PR description (`issues:` + `commits:`) when 1 valid Issue is resolved.
+    if (linkedIssues.length === 1 && !linkedIssues[0].isPullRequest) {
+      const prCommits = await fetchPullRequestCommits(gh, prNumber);
+      const isReleasePr =
+        baseRef === config.releaseBranch || /^release:\s+v/i.test(String(prTitle).trim());
+      const generatedBody = buildPrDescription({
+        issue: linkedIssues[0],
+        commits: prCommits,
+        existingBody: effectivePrBody,
+        isRelease: isReleasePr,
+      });
+
+      if (generatedBody && generatedBody.trim() !== String(effectivePrBody).trim()) {
+        const updateRes = await gh.rest(`/repos/${gh.repository}/pulls/${prNumber}`, {
+          method: "PATCH",
+          body: { body: generatedBody },
+        });
+        if (updateRes.ok) {
+          console.log(
+            `Auto-populated PR #${prNumber} description with Issue #${linkedIssues[0].number} and ${prCommits.length} commit(s).`
+          );
+        } else if (updateRes.status === 403) {
+          logWarning(
+            `Skipping PR #${prNumber} description auto-fill (read-only token on fork Pull Request).`
+          );
+        } else {
+          logWarning(`Could not update PR #${prNumber} description (HTTP ${updateRes.status}).`);
+        }
+        effectivePrBody = generatedBody;
+      }
+    }
   }
 
   const existingTagNames = baseRef === config.releaseBranch ? await gh.listAllTags() : [];
   const result = validatePullRequest({
     prTitle,
-    prBody,
+    prBody: effectivePrBody,
     baseRef,
     headRef,
     baseBranch: config.baseBranch,
@@ -470,7 +580,7 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
     headBody,
   });
 
-  const summary = extractReleaseSummary(headBody);
+  const summary = extractReleaseSummary(headBody, { stripBreakingLines: true });
   const fullNotes = [summary, changelog].filter(Boolean).join("\n\n");
   const isPrerelease = Boolean(target.semver.prereleaseChannel);
 

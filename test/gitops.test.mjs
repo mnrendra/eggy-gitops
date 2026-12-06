@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   GitOpsError,
+  buildPrDescription,
   compareSemver,
   extractLinkedIssueNumbers,
   extractReleaseSummary,
@@ -65,21 +66,26 @@ test("parseReleaseCommitSubject supports plain and (#PR) merge subjects", () => 
   assert.throws(() => parseReleaseCommitSubject("feat: something (#5)"), GitOpsError);
 });
 
-test("extractLinkedIssueNumbers and extractReleaseSummary handle template blocks", () => {
-  const body = `
-Closes #7
+test("extractLinkedIssueNumbers treats issues: block as authoritative and extractReleaseSummary supports stripBreakingLines", () => {
+  const releasePrBody = `Fixes #2 timeout regression in OIDC client.
+
+BREAKING CHANGE: dropped legacy config.
 
 issues:
-- release: v0.2.0 (#7)
+- release: v1.0.0 (#7)
 
 commits:
-- feat: eggy policy (#6) (94a216e)
+- fix: timeout (#2) (94a216e)`;
 
-release notes:
-Hardened OIDC token claims from #6.
-`;
-  assert.deepEqual(extractLinkedIssueNumbers(body), [7]);
-  assert.equal(extractReleaseSummary(body), "Hardened OIDC token claims from #6.");
+  assert.deepEqual(extractLinkedIssueNumbers(releasePrBody), [7]);
+  assert.equal(
+    extractReleaseSummary(releasePrBody),
+    "Fixes #2 timeout regression in OIDC client.\n\nBREAKING CHANGE: dropped legacy config."
+  );
+  assert.equal(
+    extractReleaseSummary(releasePrBody, { stripBreakingLines: true }),
+    "Fixes #2 timeout regression in OIDC client."
+  );
 });
 
 test("validatePullRequest enforces target branches, 1 PR = 1 Issue, version monotonicity, and BREAKING CHANGE", () => {
@@ -155,6 +161,36 @@ test("generateChangelogMarkdown renders categorized Conventional Commits notes",
   assert.match(md, /### Features/);
   assert.match(md, /\*\*oidc:\*\* validate jti \(\[#5\]/);
   assert.match(md, /### Security/);
+});
+
+test("buildPrDescription formats exact issues and 7-char commits blocks, placing them below release notes on release PRs", () => {
+  const exact = buildPrDescription({
+    issue: { number: 1, title: "feat: init feat" },
+    commits: [{ sha: "a16fc28999999999999999999999999999999999", message: "feat: init feat\n\ndetails" }],
+    existingBody: "<!-- template comment -->\n",
+    isRelease: false,
+  });
+  assert.equal(exact, "issues:\n- feat: init feat (#1)\n\ncommits:\n- feat: init feat (a16fc28)");
+
+  const withReleaseNotes = buildPrDescription({
+    issue: { number: 3, title: "release: v1.0.0" },
+    commits: [{ sha: "a16fc28999999999999999999999999999999999", message: "feat: init feat" }],
+    existingBody: "First stable release.\n\nBREAKING CHANGE: new config path.",
+    isRelease: true,
+  });
+  assert.equal(
+    withReleaseNotes,
+    "First stable release.\n\nBREAKING CHANGE: new config path.\n\nissues:\n- release: v1.0.0 (#3)\n\ncommits:\n- feat: init feat (a16fc28)"
+  );
+
+  // Idempotent when re-fed its own output:
+  const reBuilt = buildPrDescription({
+    issue: { number: 3, title: "release: v1.0.0" },
+    commits: [{ sha: "a16fc28999999999999999999999999999999999", message: "feat: init feat" }],
+    existingBody: withReleaseNotes,
+    isRelease: true,
+  });
+  assert.equal(reBuilt, withReleaseNotes);
 });
 
 test("escapeData neutralizes workflow command injection", () => {

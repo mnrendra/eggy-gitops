@@ -165,10 +165,174 @@ test("issue mode updates PR title instructions on title edit without creating a 
   );
 });
 
+test("pr-validate auto-populates blank PR description with issues and 7-char commits", async () => {
+  const commitSha = "a16fc28000000000000000000000000000000000";
+  await withMockGitHub(
+    (req, res) => {
+      if (req.url.includes("/issues?state=open")) {
+        return json(res, 200, [{ number: 1, title: "feat: init feat" }]);
+      }
+      if (req.url.includes("/pulls/2/commits?")) {
+        return json(res, 200, [
+          { sha: commitSha, parents: [{ sha: DEV_SHA }], commit: { message: "feat: init feat" } },
+        ]);
+      }
+      if (req.url.endsWith("/pulls/2") && req.method === "PATCH") {
+        return json(res, 200, { number: 2 });
+      }
+      if (req.url.endsWith("/comments?per_page=100")) return json(res, 200, []);
+      json(res, 404, {});
+    },
+    async (origin, calls) => {
+      const res = await runAction(origin, "pull_request", {
+        action: "opened",
+        pull_request: {
+          number: 2,
+          title: "feat: init feat",
+          body: "<!-- MANDATORY PULL REQUEST RULES -->\n",
+          base: { ref: "dev", repo: { full_name: "octo/example" } },
+          head: { ref: "feat/init-feat", repo: { full_name: "octo/example" } },
+          user: { login: "mnrendra" },
+        },
+      });
+      assert.equal(res.code, 0, res.stderr);
+
+      const patchPr = calls.find((c) => c.method === "PATCH" && c.url.endsWith("/pulls/2"));
+      assert.ok(patchPr);
+      assert.equal(
+        patchPr.body.body,
+        "issues:\n- feat: init feat (#1)\n\ncommits:\n- feat: init feat (a16fc28)"
+      );
+
+      // Re-running with the already-populated body must NOT call PATCH again (prevents infinite loops).
+      calls.length = 0;
+    }
+  );
+
+  await withMockGitHub(
+    (req, res) => {
+      if (req.url.endsWith("/issues/1") && req.method === "GET") {
+        return json(res, 200, { number: 1, title: "feat: init feat" });
+      }
+      if (req.url.includes("/pulls/2/commits?")) {
+        return json(res, 200, [
+          { sha: commitSha, parents: [{ sha: DEV_SHA }], commit: { message: "feat: init feat" } },
+        ]);
+      }
+      if (req.url.endsWith("/comments?per_page=100")) return json(res, 200, []);
+      json(res, 404, {});
+    },
+    async (origin, calls) => {
+      const res2 = await runAction(origin, "pull_request", {
+        action: "edited",
+        pull_request: {
+          number: 2,
+          title: "feat: init feat",
+          body: "issues:\n- feat: init feat (#1)\n\ncommits:\n- feat: init feat (a16fc28)",
+          base: { ref: "dev", repo: { full_name: "octo/example" } },
+          head: { ref: "feat/init-feat", repo: { full_name: "octo/example" } },
+          user: { login: "mnrendra" },
+        },
+      });
+      assert.equal(res2.code, 0, res2.stderr);
+      assert.ok(!calls.some((c) => c.method === "PATCH" && c.url.endsWith("/pulls/2")));
+    }
+  );
+
+  // Release PR (dev -> main): places issues: and commits: BELOW the release note!
+  await withMockGitHub(
+    (req, res) => {
+      if (req.url.includes("/issues?state=open")) {
+        return json(res, 200, [{ number: 3, title: "release: v0.2.0" }]);
+      }
+      if (req.url.includes("/pulls/4/commits?")) {
+        return json(res, 200, [
+          { sha: commitSha, parents: [{ sha: PREV_SHA }], commit: { message: "feat: init feat" } },
+        ]);
+      }
+      if (req.url.endsWith("/pulls/4") && req.method === "PATCH") {
+        return json(res, 200, { number: 4 });
+      }
+      if (req.url.includes("/tags?")) {
+        return json(res, 200, [{ name: "v0.1.0", commit: { sha: PREV_SHA } }]);
+      }
+      if (req.url.endsWith("/comments?per_page=100")) return json(res, 200, []);
+      json(res, 404, {});
+    },
+    async (origin, calls) => {
+      const resRel = await runAction(origin, "pull_request", {
+        action: "opened",
+        pull_request: {
+          number: 4,
+          title: "release: v0.2.0",
+          body: "Harden OIDC verification and policy matching.",
+          base: { ref: "main", repo: { full_name: "octo/example" } },
+          head: { ref: "dev", repo: { full_name: "octo/example" } },
+          user: { login: "mnrendra" },
+        },
+      });
+      assert.equal(resRel.code, 0, resRel.stderr);
+      const patchRel = calls.find((c) => c.method === "PATCH" && c.url.endsWith("/pulls/4"));
+      assert.ok(patchRel);
+      assert.equal(
+        patchRel.body.body,
+        "Harden OIDC verification and policy matching.\n\nissues:\n- release: v0.2.0 (#3)\n\ncommits:\n- feat: init feat (a16fc28)"
+      );
+    }
+  );
+
+  // Renaming PR title to match a different open Issue (#11) automatically rebinds `issues:` from #1 to #11!
+  await withMockGitHub(
+    (req, res) => {
+      if (req.url.endsWith("/issues/1") && req.method === "GET") {
+        return json(res, 200, { number: 1, title: "feat: init feat" });
+      }
+      if (req.url.includes("/issues?state=open")) {
+        return json(res, 200, [
+          { number: 1, title: "feat: init feat" },
+          { number: 11, title: "feat: second task" },
+        ]);
+      }
+      if (req.url.includes("/pulls/2/commits?")) {
+        return json(res, 200, [
+          { sha: commitSha, parents: [{ sha: DEV_SHA }], commit: { message: "feat: second task" } },
+        ]);
+      }
+      if (req.url.endsWith("/pulls/2") && req.method === "PATCH") {
+        return json(res, 200, { number: 2 });
+      }
+      if (req.url.endsWith("/comments?per_page=100")) return json(res, 200, []);
+      json(res, 404, {});
+    },
+    async (origin, calls) => {
+      const resRebind = await runAction(origin, "pull_request", {
+        action: "edited",
+        pull_request: {
+          number: 2,
+          title: "feat: second task",
+          body: "issues:\n- feat: init feat (#1)\n\ncommits:\n- feat: init feat (a16fc28)",
+          base: { ref: "dev", repo: { full_name: "octo/example" } },
+          head: { ref: "feat/second-task", repo: { full_name: "octo/example" } },
+          user: { login: "mnrendra" },
+        },
+      });
+      assert.equal(resRebind.code, 0, resRebind.stderr);
+      const patchRebind = calls.find((c) => c.method === "PATCH" && c.url.endsWith("/pulls/2"));
+      assert.ok(patchRebind);
+      assert.equal(
+        patchRebind.body.body,
+        "issues:\n- feat: second task (#11)\n\ncommits:\n- feat: second task (a16fc28)"
+      );
+    }
+  );
+});
+
 test("pr-validate fails closed when /tags API returns 500", async () => {
   await withMockGitHub(
     (req, res) => {
       if (req.url.endsWith("/issues/8")) return json(res, 200, { number: 8, title: "release: v0.1.0" });
+      if (req.url.includes("/pulls/9/commits?")) return json(res, 200, []);
+      if (req.url.endsWith("/pulls/9") && req.method === "PATCH") return json(res, 200, {});
       if (req.url.includes("/tags?")) return json(res, 500, { message: "Internal error" });
       json(res, 404, {});
     },
@@ -195,6 +359,12 @@ test("pr-validate blocks version regression and gracefully warns on 403 fork com
     (req, res) => {
       if (req.url.endsWith("/issues/8") && req.method === "GET") {
         return json(res, 200, { number: 8, title: "release: v0.1.0" });
+      }
+      if (req.url.includes("/pulls/9/commits?")) {
+        return json(res, 200, [{ sha: DEV_SHA, parents: [{ sha: PREV_SHA }], commit: { message: "feat: x" } }]);
+      }
+      if (req.url.endsWith("/pulls/9") && req.method === "PATCH") {
+        return json(res, 403, {});
       }
       if (req.url.includes("/tags?")) {
         return json(res, 200, [{ name: "v0.2.0", commit: { sha: PREV_SHA } }]);
@@ -321,7 +491,8 @@ test("release mode publishes tag, GitHub Release notes, and floating tags, and b
 
       const releaseCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/releases"));
       assert.equal(releaseCall.body.tag_name, "v1.0.0");
-      assert.match(releaseCall.body.body, /First stable release\./);
+      assert.match(releaseCall.body.body, /^First stable release\.\n\n## \[1\.0\.0\]/);
+      assert.doesNotMatch(releaseCall.body.body, /^[\s\S]*BREAKING CHANGE:[\s\S]*### ⚠ BREAKING CHANGES/);
       assert.match(releaseCall.body.body, /### ⚠ BREAKING CHANGES/);
       assert.match(releaseCall.body.body, /### Features/);
     }

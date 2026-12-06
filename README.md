@@ -7,8 +7,9 @@ Zero-dependency **Node 24** GitHub Action to enforce a clean, deterministic **1 
 1. **Issue Title Enforcement & Automatic Branching (`issues`):**
    - Validates that every Issue starts with a Conventional Commit prefix (e.g., `chore: update md files`, `feat: add rate limiter`) or a release prefix (`release: v1.0.0`).
    - Automatically provisions a dedicated `<type>/<slug>` branch checked out from `dev` and links it to the Issue's **Development** sidebar.
-2. **Pull Request Governance & Auto-Close (`pull_request` / `pull_request_target`):**
+2. **Pull Request Governance, Auto-Description, & Auto-Close (`pull_request` / `pull_request_target`):**
    - Enforces **1 Pull Request = 1 Issue** with character-for-character matching titles.
+   - Automatically populates and keeps the PR description synchronized in `issues:` + `commits:` (`<7-char-sha>`) format even when the PR description is left blank!
    - Enforces `dev` → `main` release rules: PR title must be `release: v<version>`, must include concise `release notes:`, must be **strictly higher** than the latest existing release tag (otherwise blocks the PR and asks to rename it), and must include `BREAKING CHANGE:` whenever incrementing the **major** version.
    - Automatically closes the linked Issue when a PR merges into `dev` or `main`.
 3. **Deterministic Tagging & GitHub Release Publishing (`push` on `main`):**
@@ -67,6 +68,9 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: pr-validate-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     permissions:
       contents: read
       issues: write
@@ -78,6 +82,9 @@ jobs:
     if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: pr-close-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       issues: write
       pull-requests: read

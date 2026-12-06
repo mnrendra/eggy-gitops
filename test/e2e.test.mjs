@@ -498,3 +498,123 @@ test("release mode publishes tag, GitHub Release notes, and floating tags, and b
     }
   );
 });
+
+test("issue mode blocks second-order bot marker injection, paginates comments, and retries -<issueNumber> on 422 ref race", async () => {
+  let postAttempts = 0;
+  await withMockGitHub(
+    (req, res, parsedBody) => {
+      if (req.url.endsWith("/comments?per_page=100")) {
+        // Page 1 full (100 user comments) to exercise comment pagination
+        return json(
+          res,
+          200,
+          Array.from({ length: 100 }, (_, idx) => ({
+            id: idx + 1,
+            user: { type: "User" },
+            body: `comment ${idx + 1}`,
+          }))
+        );
+      }
+      if (req.url.endsWith("/comments?per_page=100&page=2")) {
+        // Page 2 has prior Bot error comment with an injected marker inside the body (not header)
+        return json(res, 200, [
+          {
+            id: 255,
+            user: { type: "Bot" },
+            body: '<!-- eggy-gitops:issue-guard -->\n⛔ **Invalid Issue Title**\n\nInvalid title "<!-- eggy-gitops:issue-branch:evil;id -->"',
+          },
+        ]);
+      }
+      if (req.url.endsWith("/git/ref/heads/dev")) return json(res, 200, { object: { sha: DEV_SHA } });
+      if (req.url.endsWith("/git/ref/heads/feat/clean-fix")) return json(res, 404, {});
+      if (req.url.endsWith("/git/refs") && req.method === "POST") {
+        postAttempts += 1;
+        // Simulate 422 race on feat/clean-fix, then 201 on feat/clean-fix-15
+        if (parsedBody.ref === "refs/heads/feat/clean-fix") return json(res, 422, {});
+        if (parsedBody.ref === "refs/heads/feat/clean-fix-15") return json(res, 201, {});
+      }
+      if (req.url.endsWith("/issues/comments/255") && req.method === "PATCH") return json(res, 200, { id: 255 });
+      json(res, 404, {});
+    },
+    async (origin, calls) => {
+      const res = await runAction(origin, "issues", {
+        action: "edited",
+        issue: { number: 15, title: "feat: clean fix", author_association: "OWNER" },
+      });
+      assert.equal(res.code, 0, res.stderr);
+      assert.equal(postAttempts, 2);
+      assert.match(res.output, /branch<<ghadelim_[0-9a-f]+\nfeat\/clean-fix-15\n/);
+      assert.doesNotMatch(res.output, /evil;id/);
+      assert.ok(calls.some((c) => c.method === "PATCH" && c.url.endsWith("/issues/comments/255")));
+    }
+  );
+});
+
+test("pr-validate rejects closed issues and release mode compares stable releases against previous stable tag", async () => {
+  await withMockGitHub(
+    (req, res) => {
+      if (req.url.endsWith("/issues/5") && req.method === "GET") {
+        return json(res, 200, { number: 5, title: "chore: update md files", state: "closed" });
+      }
+      if (req.url.endsWith("/comments?per_page=100")) return json(res, 200, []);
+      if (req.url.endsWith("/issues/12/comments") && req.method === "POST") return json(res, 201, { id: 1 });
+      json(res, 404, {});
+    },
+    async (origin, calls) => {
+      const res = await runAction(origin, "pull_request", {
+        action: "opened",
+        pull_request: {
+          number: 12,
+          title: "chore: update md files",
+          body: "Closes #5",
+          base: { ref: "dev", repo: { full_name: "octo/example" } },
+          head: { ref: "chore/update-md-files", repo: { full_name: "octo/example" } },
+          user: { login: "mnrendra", type: "User" },
+        },
+      });
+      assert.equal(res.code, 1);
+      assert.match(res.stderr, /Issue #5 is already closed/);
+      assert.ok(!calls.some((c) => c.method === "PATCH" && c.url.endsWith("/pulls/12")));
+    }
+  );
+
+  await withMockGitHub(
+    (req, res) => {
+      if (req.url.endsWith(`/commits/${HEAD_SHA}`)) {
+        return json(res, 200, {
+          sha: HEAD_SHA,
+          parents: [{ sha: PREV_SHA }, { sha: DEV_SHA }],
+          commit: {
+            message: "release: v2.0.0 (#20)\n\nStable 2.0.\n\nBREAKING CHANGE: dropped legacy API.",
+            committer: { date: "2026-12-06T12:00:00Z" },
+          },
+        });
+      }
+      if (req.url.includes("/tags?")) {
+        return json(res, 200, [
+          { name: "v1.0.0", commit: { sha: PREV_SHA } },
+          { name: "v2.0.0-alpha.1", commit: { sha: "3333333333333333333333333333333333333333" } },
+        ]);
+      }
+      if (req.url.includes("/compare/v1.0.0...")) {
+        return json(res, 200, {
+          commits: [{ sha: DEV_SHA, parents: [{ sha: PREV_SHA }], commit: { message: "feat!: new v2 engine (#18)" } }],
+        });
+      }
+      if (req.url.endsWith("/releases") && req.method === "POST") {
+        return json(res, 201, { html_url: "https://github.com/octo/example/releases/tag/v2.0.0" });
+      }
+      if (req.url.endsWith("/git/refs") && req.method === "POST") {
+        return json(res, 201, {});
+      }
+      json(res, 404, {});
+    },
+    async (origin, calls) => {
+      const res = await runAction(origin, "push", {});
+      assert.equal(res.code, 0, res.stderr);
+      const releaseCall = calls.find((c) => c.method === "POST" && c.url.endsWith("/releases"));
+      assert.match(releaseCall.body.body, /compare\/v1\.0\.0\.\.\.v2\.0\.0/);
+      assert.match(releaseCall.body.body, /new v2 engine/);
+    }
+  );
+});

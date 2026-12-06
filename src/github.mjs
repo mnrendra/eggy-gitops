@@ -4,7 +4,9 @@ import { randomBytes } from "node:crypto";
 export const USER_AGENT = "eggy-gitops/1";
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const MAX_MESSAGE_LENGTH = 1500;
-const BOT_MARKER_PREFIX = "<!-- eggy-gitops:";
+const BOT_MARKER_LINE_RE = /^<!-- eggy-gitops:[a-z0-9-]+(?::[^\s>]+)? -->$/;
+const MAX_TAG_PAGES = 50;
+const MAX_COMMENT_PAGES = 10;
 
 export class ActionRuntimeError extends Error {}
 
@@ -72,13 +74,46 @@ function validateEndpointUrl(name, rawUrl) {
   return url.toString().replace(/\/+$/, "");
 }
 
+export function sanitizeCommentText(value) {
+  return String(value ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]")
+    .replace(/`/g, "'")
+    .replace(/@/g, "&#64;")
+    .trim();
+}
+
+export function formatInlineCode(value) {
+  const clean = String(value ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/<!--/g, "< !--")
+    .replace(/-->/g, "-- >")
+    .replace(/`/g, "'")
+    .trim();
+  return `\`${clean}\``;
+}
+
+export function extractLeadingBotMarkers(body) {
+  if (typeof body !== "string") return [];
+  const markers = [];
+  for (const line of body.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!BOT_MARKER_LINE_RE.test(trimmed)) break;
+    markers.push(trimmed);
+  }
+  return markers;
+}
+
 function isTrustedBotComment(comment, marker) {
-  return (
-    comment?.user?.type === "Bot" &&
-    typeof comment?.body === "string" &&
-    comment.body.startsWith(BOT_MARKER_PREFIX) &&
-    comment.body.includes(marker)
-  );
+  if (comment?.user?.type !== "Bot" || typeof comment?.body !== "string") {
+    return false;
+  }
+  const markers = extractLeadingBotMarkers(comment.body);
+  return markers.some((m) => (marker.endsWith("-->") ? m === marker : m.startsWith(marker)));
 }
 
 export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serverUrl, timeoutMs }) {
@@ -152,7 +187,7 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
    */
   async function listAllTags() {
     const tags = [];
-    for (let page = 1; page <= 50; page += 1) {
+    for (let page = 1; page <= MAX_TAG_PAGES; page += 1) {
       const res = await rest(`/repos/${repository}/tags?per_page=100&page=${page}`);
       if (!res.ok || !Array.isArray(res.data)) {
         throw new ActionRuntimeError(`Failed to list repository tags (HTTP ${res.status}).`);
@@ -164,14 +199,25 @@ export function createGitHubClient({ token, repository, apiUrl, graphqlUrl, serv
         }
       }
       if (res.data.length < 100) break;
+      if (page === MAX_TAG_PAGES) {
+        throw new ActionRuntimeError(
+          `Repository exceeds ${MAX_TAG_PAGES * 100} tags pagination limit; refusing to guess latest SemVer tag.`
+        );
+      }
     }
     return tags;
   }
 
   async function findCommentWithMarker(issueNumber, marker) {
-    const res = await rest(`/repos/${repository}/issues/${issueNumber}/comments?per_page=100`);
-    if (!res.ok || !Array.isArray(res.data)) return null;
-    return res.data.find((c) => isTrustedBotComment(c, marker)) || null;
+    for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
+      const pageSuffix = page === 1 ? "" : `&page=${page}`;
+      const res = await rest(`/repos/${repository}/issues/${issueNumber}/comments?per_page=100${pageSuffix}`);
+      if (!res.ok || !Array.isArray(res.data)) return null;
+      const found = res.data.find((c) => isTrustedBotComment(c, marker));
+      if (found) return found;
+      if (res.data.length < 100) break;
+    }
+    return null;
   }
 
   async function upsertBotComment(issueNumber, marker, markdownBody) {

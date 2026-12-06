@@ -1,4 +1,5 @@
 import {
+  buildBranchMatrix,
   buildPrDescription,
   compareSemver,
   extractLinkedIssueNumbers,
@@ -7,16 +8,25 @@ import {
   generateChangelogMarkdown,
   hasBreakingChangeMarker,
   hasBreakingCommit,
+  matchTrustedBotRule,
   parseIssueOrPrTitle,
   parseReleaseCommitSubject,
   suggestNextPatchVersion,
+  validateBranchName,
   validatePullRequest,
 } from "./gitops.mjs";
-import { ActionRuntimeError, logWarning, setOutput } from "./github.mjs";
+import {
+  ActionRuntimeError,
+  extractLeadingBotMarkers,
+  formatInlineCode,
+  logWarning,
+  sanitizeCommentText,
+  setOutput,
+} from "./github.mjs";
 
 const ISSUE_GUARD_MARKER = "<!-- eggy-gitops:issue-guard -->";
 const ISSUE_BRANCH_MARKER_PREFIX = "<!-- eggy-gitops:issue-branch:";
-const ISSUE_BRANCH_EXTRACT_RE = /<!-- eggy-gitops:issue-branch:([^\s>]+)\s*-->/;
+const ISSUE_BRANCH_MARKER_LINE_RE = /^<!-- eggy-gitops:issue-branch:([^\s>]+) -->$/;
 const PR_GUARD_MARKER = "<!-- eggy-gitops:pr-guard -->";
 
 const encodeRef = (ref) => String(ref).split("/").map(encodeURIComponent).join("/");
@@ -26,26 +36,51 @@ function isTrustedAuthorAssociation(association, allowedSet) {
   return allowedSet.has(String(association || "NONE").trim().toUpperCase());
 }
 
-function renderIssueBranchComment({ branchName, baseBranch, issueTitle, issueNumber }) {
+function renderIssueBranchComment({ branchName, devBranch, issueTitle }) {
   return [
     `${ISSUE_BRANCH_MARKER_PREFIX}${branchName} -->`,
-    `✅ **Branch \`${branchName}\` ready (from \`${baseBranch}\`)**`,
+    `✅ **Branch ${formatInlineCode(branchName)} ready (from ${formatInlineCode(devBranch)})**`,
     "",
     "```sh",
     "git fetch origin",
     `git checkout ${branchName}`,
     "```",
     "",
-    `When ready, open a Pull Request from \`${branchName}\` → \`${baseBranch}\` with the exact title **\`${issueTitle}\`** (Squash & Merge) — \`issues:\` and \`commits:\` in the PR description will be filled automatically.`,
+    `When ready, open a Pull Request from ${formatInlineCode(branchName)} → ${formatInlineCode(devBranch)} with the exact title **${formatInlineCode(issueTitle)}** (Squash & Merge) — \`issues:\` and \`commits:\` in the PR description will be filled automatically.`,
   ].join("\n");
 }
 
-async function createBranchFromBase(gh, { baseBranch, issueNodeId, issueNumber, desiredBranch }) {
-  const baseRef = await gh.rest(`/repos/${gh.repository}/git/ref/heads/${encodeRef(baseBranch)}`);
-  if (!baseRef.ok || typeof baseRef.data?.object?.sha !== "string") {
-    throw new ActionRuntimeError(`Required base branch '${baseBranch}' does not exist in ${gh.repository}.`);
+function extractValidatedBranchFromComment(commentBody) {
+  for (const marker of extractLeadingBotMarkers(commentBody)) {
+    const match = marker.match(ISSUE_BRANCH_MARKER_LINE_RE);
+    if (!match?.[1]) continue;
+    try {
+      return validateBranchName(match[1], "existing issue branch");
+    } catch {
+      return null;
+    }
   }
-  const baseSha = baseRef.data.object.sha;
+  return null;
+}
+
+async function resolveDevBranchRef(gh, config) {
+  const candidates = config.branchMatrix?.devCandidates || [config.devBranch, "development"];
+  for (const candidate of candidates) {
+    const res = await gh.rest(`/repos/${gh.repository}/git/ref/heads/${encodeRef(candidate)}`);
+    if (res.ok && typeof res.data?.object?.sha === "string") {
+      return { resolvedDev: candidate, sha: res.data.object.sha };
+    }
+  }
+  throw new ActionRuntimeError(
+    `Required dev branch (${candidates.map((c) => `'${c}'`).join(" or ")}) does not exist in ${gh.repository}.`
+  );
+}
+
+async function createBranchFromDev(
+  gh,
+  { config, issueNodeId, repositoryNodeId, issueNumber, desiredBranch }
+) {
+  const { resolvedDev, sha: baseSha } = await resolveDevBranchRef(gh, config);
 
   let branchName = desiredBranch;
   const checkExisting = await gh.rest(`/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`);
@@ -54,11 +89,14 @@ async function createBranchFromBase(gh, { baseBranch, issueNodeId, issueNumber, 
   }
 
   if (issueNodeId) {
-    const repoQuery = await gh.graphql(
-      `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }`,
-      { owner: gh.owner, name: gh.repo }
-    );
-    const repositoryId = repoQuery.data?.repository?.id;
+    let repositoryId = repositoryNodeId || "";
+    if (!repositoryId) {
+      const repoQuery = await gh.graphql(
+        `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }`,
+        { owner: gh.owner, name: gh.repo }
+      );
+      repositoryId = repoQuery.data?.repository?.id || "";
+    }
     if (repositoryId) {
       const linked = await gh.graphql(
         `mutation($input: CreateLinkedBranchInput!) {
@@ -75,22 +113,41 @@ async function createBranchFromBase(gh, { baseBranch, issueNodeId, issueNumber, 
           },
         }
       );
-      if (linked.ok && linked.data?.createLinkedBranch?.linkedBranch?.ref?.name) {
-        return linked.data.createLinkedBranch.linkedBranch.ref.name;
+      const linkedName = linked.data?.createLinkedBranch?.linkedBranch?.ref?.name;
+      if (linked.ok && linkedName) {
+        return { branchName: validateBranchName(linkedName, "linked branch"), resolvedDev };
       }
     }
   }
 
-  const created = await gh.rest(`/repos/${gh.repository}/git/refs`, {
+  let created = await gh.rest(`/repos/${gh.repository}/git/refs`, {
     method: "POST",
     body: { ref: `refs/heads/${branchName}`, sha: baseSha },
   });
-  if (created.status !== 201 && created.status !== 422) {
+
+  const fallbackBranch = `${desiredBranch}-${issueNumber}`;
+  if (created.status === 422 && branchName !== fallbackBranch) {
+    branchName = fallbackBranch;
+    created = await gh.rest(`/repos/${gh.repository}/git/refs`, {
+      method: "POST",
+      body: { ref: `refs/heads/${branchName}`, sha: baseSha },
+    });
+  }
+
+  if (created.status !== 201) {
+    if (created.status === 422) {
+      const verifyExisting = await gh.rest(
+        `/repos/${gh.repository}/git/ref/heads/${encodeRef(branchName)}`
+      );
+      if (verifyExisting.ok && typeof verifyExisting.data?.object?.sha === "string") {
+        return { branchName, resolvedDev };
+      }
+    }
     throw new ActionRuntimeError(
-      `Failed to create branch '${branchName}' from '${baseBranch}' (HTTP ${created.status}).`
+      `Failed to create branch '${branchName}' from '${resolvedDev}' (HTTP ${created.status}).`
     );
   }
-  return branchName;
+  return { branchName, resolvedDev };
 }
 
 export async function runIssueMode(gh, event, config) {
@@ -102,6 +159,7 @@ export async function runIssueMode(gh, event, config) {
   const issueNumber = issue.number;
   const issueTitle = issue.title || "";
   const issueNodeId = issue.node_id || "";
+  const repositoryNodeId = event?.repository?.node_id || "";
   const canProvisionBranch = isTrustedAuthorAssociation(
     issue.author_association,
     config.branchAuthorAssociations
@@ -117,13 +175,13 @@ export async function runIssueMode(gh, event, config) {
       [
         "⛔ **Invalid Issue Title**",
         "",
-        err.message,
+        sanitizeCommentText(err.message),
         "",
         "**Required formats:**",
         "- Regular task: `<type>: <description>` (e.g. `chore: update md files`, `feat: add rate limit check`)",
         "- Release task: `release: v<major>.<minor>.<patch>` (e.g. `release: v1.0.0`)",
         "",
-        `_Rename this issue title to re-run validation${canProvisionBranch ? ` and create its branch from \`${config.baseBranch}\` automatically` : ""}._`,
+        `_Rename this issue title to re-run validation${canProvisionBranch ? ` and create its branch from ${formatInlineCode(config.devBranch)} automatically` : ""}._`,
       ].join("\n")
     );
     throw new ActionRuntimeError(err.message);
@@ -145,14 +203,14 @@ export async function runIssueMode(gh, event, config) {
       throw new ActionRuntimeError(msg);
     }
 
-    const compareUrl = `${gh.repoWebUrl}/compare/${encodeURIComponent(config.releaseBranch)}...${encodeURIComponent(config.baseBranch)}?expand=1&title=${encodeURIComponent(parsed.title)}`;
+    const compareUrl = `${gh.repoWebUrl}/compare/${encodeURIComponent(config.mainBranch)}...${encodeURIComponent(config.devBranch)}?expand=1&title=${encodeURIComponent(parsed.title)}`;
     await gh.upsertBotComment(
       issueNumber,
       ISSUE_GUARD_MARKER,
       [
         `✅ **Release Issue Validated (\`${parsed.tag}\`)**`,
         "",
-        `- Open the release Pull Request from \`${config.baseBranch}\` → \`${config.releaseBranch}\` named **\`${parsed.title}\`**: [Create Release PR](${compareUrl})`,
+        `- Open the release Pull Request from \`${config.devBranch}\` → \`${config.mainBranch}\` named **\`${parsed.title}\`**: [Create Release PR](${compareUrl})`,
         "- `issues:` and `commits:` will be populated automatically; include concise release notes and use **Create a merge commit**.",
         ...(latest && parsed.semver.major > latest.major
           ? [`- ⚠️ Major version bump (\`v${latest.version}\` → \`${parsed.tag}\`): include \`BREAKING CHANGE: ...\` in both the PR description and merge commit description.`]
@@ -169,7 +227,7 @@ export async function runIssueMode(gh, event, config) {
       [
         "✅ **Issue Title Validated**",
         "",
-        `Automatic in-repository branch creation from \`${config.baseBranch}\` is restricted to repository collaborators. External contributors may fork \`${config.baseBranch}\` into \`${parsed.branchName}\` and open a Pull Request targeting \`${config.baseBranch}\` titled **\`${parsed.title}\`** with \`Closes #${issueNumber}\`.`,
+        `Automatic in-repository branch creation from ${formatInlineCode(config.devBranch)} is restricted to repository collaborators. External contributors may fork ${formatInlineCode(config.devBranch)} into ${formatInlineCode(parsed.branchName)} and open a Pull Request targeting ${formatInlineCode(config.devBranch)} titled **${formatInlineCode(parsed.title)}** with \`Closes #${issueNumber}\`.`,
       ].join("\n")
     );
     console.log(
@@ -179,18 +237,18 @@ export async function runIssueMode(gh, event, config) {
   }
 
   const existingBranchComment = await gh.findCommentWithMarker(issueNumber, ISSUE_BRANCH_MARKER_PREFIX);
-  if (existingBranchComment) {
-    const match = existingBranchComment.body.match(ISSUE_BRANCH_EXTRACT_RE);
-    const existingBranch = match?.[1] || parsed.branchName;
+  const existingBranch = existingBranchComment
+    ? extractValidatedBranchFromComment(existingBranchComment.body)
+    : null;
+  if (existingBranch) {
     setOutput("branch", existingBranch);
     await gh.upsertBotComment(
       issueNumber,
       ISSUE_GUARD_MARKER,
       renderIssueBranchComment({
         branchName: existingBranch,
-        baseBranch: config.baseBranch,
+        devBranch: config.devBranch,
         issueTitle: parsed.title,
-        issueNumber,
       })
     );
     console.log(
@@ -199,9 +257,10 @@ export async function runIssueMode(gh, event, config) {
     return;
   }
 
-  const branchName = await createBranchFromBase(gh, {
-    baseBranch: config.baseBranch,
+  const { branchName, resolvedDev } = await createBranchFromDev(gh, {
+    config,
     issueNodeId,
+    repositoryNodeId,
     issueNumber,
     desiredBranch: parsed.branchName,
   });
@@ -212,12 +271,11 @@ export async function runIssueMode(gh, event, config) {
     ISSUE_GUARD_MARKER,
     renderIssueBranchComment({
       branchName,
-      baseBranch: config.baseBranch,
+      devBranch: resolvedDev,
       issueTitle: parsed.title,
-      issueNumber,
     })
   );
-  console.log(`Created branch '${branchName}' from '${config.baseBranch}' for Issue #${issueNumber}.`);
+  console.log(`Created branch '${branchName}' from '${resolvedDev}' for Issue #${issueNumber}.`);
 }
 
 async function findOpenIssuesByExactTitle(gh, targetTitle, headRef) {
@@ -291,9 +349,29 @@ export async function runPrValidateMode(gh, event, config) {
   const headRef = pr.head?.ref || "";
   const isSameRepo = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
   const authorLogin = pr.user?.login || "";
+  const authorType = pr.user?.type === "Bot" ? "Bot" : "User";
+  const matrix =
+    config.branchMatrix ||
+    buildBranchMatrix({
+      mainBranch: config.mainBranch,
+      devBranch: config.devBranch,
+      hotfixBranch: config.hotfixBranch,
+      allowedTypes: config.allowedTypes,
+    });
+  const targetRule = matrix.targets.get(baseRef);
+  const isTrustedBot = Boolean(
+    targetRule &&
+      matchTrustedBotRule({
+        headRef,
+        authorLogin,
+        authorType,
+        isSameRepo,
+        botRules: targetRule.allowedBots,
+      })
+  );
 
   let linkedIssues = [];
-  if (authorLogin !== "dependabot[bot]") {
+  if (!isTrustedBot) {
     const issueNumbers = extractLinkedIssueNumbers(effectivePrBody);
     if (issueNumbers.length > 0) {
       for (const num of issueNumbers) {
@@ -305,6 +383,7 @@ export async function runPrValidateMode(gh, event, config) {
         linkedIssues.push({
           number: num,
           title: res.data.title || "",
+          state: typeof res.data.state === "string" ? res.data.state : "open",
           isPullRequest: Boolean(res.data.pull_request),
         });
       }
@@ -332,11 +411,15 @@ export async function runPrValidateMode(gh, event, config) {
       }
     }
 
-    // Auto-populate / sync PR description (`issues:` + `commits:`) when 1 valid Issue is resolved.
-    if (linkedIssues.length === 1 && !linkedIssues[0].isPullRequest) {
+    // Auto-populate / sync PR description (`issues:` + `commits:`) when 1 valid open Issue is resolved.
+    if (
+      linkedIssues.length === 1 &&
+      !linkedIssues[0].isPullRequest &&
+      String(linkedIssues[0].state || "open").toLowerCase() === "open"
+    ) {
       const prCommits = await fetchPullRequestCommits(gh, prNumber);
       const isReleasePr =
-        baseRef === config.releaseBranch || /^release:\s+v/i.test(String(prTitle).trim());
+        targetRule?.kind === "release" || /^release:\s+v/i.test(String(prTitle).trim());
       const generatedBody = buildPrDescription({
         issue: linkedIssues[0],
         commits: prCommits,
@@ -365,17 +448,20 @@ export async function runPrValidateMode(gh, event, config) {
     }
   }
 
-  const existingTagNames = baseRef === config.releaseBranch ? await gh.listAllTags() : [];
+  const existingTagNames = targetRule?.kind === "release" ? await gh.listAllTags() : [];
   const result = validatePullRequest({
     prTitle,
     prBody: effectivePrBody,
     baseRef,
     headRef,
-    baseBranch: config.baseBranch,
-    releaseBranch: config.releaseBranch,
+    mainBranch: config.mainBranch,
+    devBranch: config.devBranch,
+    hotfixBranch: config.hotfixBranch,
     allowedTypes: config.allowedTypes,
+    branchMatrix: matrix,
     isSameRepo,
     authorLogin,
+    authorType,
     linkedIssues,
     existingTagNames,
   });
@@ -387,7 +473,7 @@ export async function runPrValidateMode(gh, event, config) {
       [
         "⛔ **Pull Request Governance Check Failed**",
         "",
-        ...result.errors.map((e) => `- ${e}`),
+        ...result.errors.map((e) => `- ${sanitizeCommentText(e)}`),
         "",
         "_Update the Pull Request title/description to automatically re-run this check._",
       ].join("\n")
@@ -406,6 +492,10 @@ export async function runPrCloseMode(gh, event) {
   const pr = event?.pull_request;
   if (!pr || !pr.merged) {
     console.log("Pull Request was not merged; nothing to close.");
+    return;
+  }
+  if (pr.user?.type === "Bot") {
+    console.log("Bot Pull Request merged; skipping issue auto-close.");
     return;
   }
 
@@ -500,7 +590,7 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
     return;
   }
 
-  const expectedRef = `refs/heads/${config.releaseBranch}`;
+  const expectedRef = `refs/heads/${config.mainBranch}`;
   if (gitRef && gitRef !== expectedRef) {
     throw new ActionRuntimeError(
       `Release mode must run on '${expectedRef}' (got '${gitRef}').`
@@ -519,7 +609,7 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
   const parents = headCommitRes.data.parents || [];
   if (parents.length < 2) {
     throw new ActionRuntimeError(
-      `Release aborted: push to '${config.releaseBranch}' must be a merge commit from '${config.baseBranch}' (not squash or rebase).`
+      `Release aborted: push to '${config.mainBranch}' must be a merge commit from 'dev'/'development', 'hotfix', or 'release' (not squash or rebase).`
     );
   }
 
@@ -529,7 +619,7 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
 
   let target;
   try {
-    target = parseReleaseCommitSubject(headSubject, config.releaseBranch);
+    target = parseReleaseCommitSubject(headSubject, config.mainBranch);
   } catch (err) {
     throw new ActionRuntimeError(`Release aborted: ${err.message}`);
   }
@@ -555,17 +645,21 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
     );
   }
 
-  const previousTag = latest ? `v${latest.version}` : null;
+  const isPrerelease = Boolean(target.semver.prereleaseChannel);
+  const baseline = !isPrerelease
+    ? findLatestVersion(otherTags, { stableOnly: true }) || latest
+    : latest;
+  const previousTag = baseline ? `v${baseline.version}` : null;
   const commits = await fetchCommitsForRelease(gh, previousTag, headSha);
 
   if (
-    latest &&
-    target.semver.major > latest.major &&
+    baseline &&
+    target.semver.major > baseline.major &&
     !hasBreakingChangeMarker(headBody) &&
     !hasBreakingCommit(commits)
   ) {
     throw new ActionRuntimeError(
-      `Release aborted: ${target.tag} increments MAJOR version from v${latest.version} without a BREAKING CHANGE note in the PR/merge commit or commits.`
+      `Release aborted: ${target.tag} increments MAJOR version from v${baseline.version} without a BREAKING CHANGE note in the PR/merge commit or commits.`
     );
   }
 
@@ -582,7 +676,6 @@ export async function runReleaseMode(gh, config, { headSha, gitRef = "", event =
 
   const summary = extractReleaseSummary(headBody, { stripBreakingLines: true });
   const fullNotes = [summary, changelog].filter(Boolean).join("\n\n");
-  const isPrerelease = Boolean(target.semver.prereleaseChannel);
 
   const releaseRes = await gh.rest(`/repos/${gh.repository}/releases`, {
     method: "POST",

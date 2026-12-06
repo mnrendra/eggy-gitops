@@ -1,5 +1,5 @@
 name: "Eggy GitOps"
-description: "Zero-dependency GitOps governance & release action: configurable branch matrix, 1 Issue = 1 Branch = 1 PR, trusted bot support, and SemVer releases."
+description: "Zero-dependency GitOps governance action: 1 Issue = 1 Branch = 1 PR, branch matrix rules, and SemVer releases."
 author: "Muhammad Nur Rendra"
 branding:
   icon: "git-merge"

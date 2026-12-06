@@ -2,7 +2,7 @@
   "name": "@mnrendra/eggy-gitops",
   "version": "0.0.0-development",
   "private": true,
-  "description": "Zero-dependency GitOps governance & release GitHub Action: enforce 1 Issue = 1 Branch (from dev) = 1 PR, block version regressions, auto-close issues, and publish SemVer tags & releases.",
+  "description": "Zero-dependency GitOps governance action: 1 Issue = 1 Branch = 1 PR, branch matrix rules, and SemVer releases.",
   "type": "module",
   "license": "MIT",
   "author": {

@@ -1,0 +1,29 @@
+{
+  "name": "@mnrendra/eggy-gitops",
+  "version": "0.0.0-development",
+  "private": true,
+  "description": "Zero-dependency GitOps governance & release GitHub Action: enforce 1 Issue = 1 Branch (from dev) = 1 PR, block version regressions, auto-close issues, and publish SemVer tags & releases.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Muhammad Nur Rendra",
+    "url": "https://github.com/mnrendra"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mnrendra/eggy-gitops.git"
+  },
+  "homepage": "https://github.com/mnrendra/eggy-gitops#readme",
+  "bugs": {
+    "url": "https://github.com/mnrendra/eggy-gitops/issues"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "check": "node --check src/gitops.mjs && node --check src/github.mjs && node --check src/handlers.mjs && node --check src/main.mjs && node --check test/gitops.test.mjs && node --check test/e2e.test.mjs",
+    "test": "node --test test/",
+    "test:watch": "node --test --watch test/",
+    "verify": "npm run check && npm test"
+  }
+}

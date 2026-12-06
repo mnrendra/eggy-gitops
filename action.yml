@@ -1,0 +1,60 @@
+name: "Eggy GitOps"
+description: "Zero-dependency GitOps governance & release action: enforce 1 Issue = 1 Branch (from dev) = 1 PR, block version regressions, auto-close issues, and publish SemVer tags & releases."
+author: "Muhammad Nur Rendra"
+branding:
+  icon: "git-merge"
+  color: "green"
+
+inputs:
+  mode:
+    description: "Execution mode: 'auto' (detect from event), 'issue', 'pr-validate', 'pr-close', or 'release'."
+    required: false
+    default: "auto"
+  github-token:
+    description: "GitHub token (GITHUB_TOKEN or a GitHub App installation token such as eggy-token-setup)."
+    required: false
+    default: "${{ github.token }}"
+  base-branch:
+    description: "Integration branch from which issue branches are created and into which work PRs squash-merge."
+    required: false
+    default: "dev"
+  release-branch:
+    description: "Production branch into which the integration branch merges via 'release: v<version>' PRs."
+    required: false
+    default: "main"
+  sync-floating-tags:
+    description: "Automatically create/update floating v<major> and v<major>.<minor> tags on stable releases ('true' or 'false')."
+    required: false
+    default: "true"
+  allowed-types:
+    description: "Comma-separated Conventional Commit types allowed for work issues and PRs."
+    required: false
+    default: "feat,fix,security,perf,refactor,docs,build,ci,chore,test,style,revert"
+  branch-author-associations:
+    description: "Comma-separated author_association values allowed to auto-create repository branches on issue creation (or 'ALL')."
+    required: false
+    default: "OWNER,MEMBER,COLLABORATOR"
+  timeout-ms:
+    description: "HTTP request timeout in milliseconds (1000-120000)."
+    required: false
+    default: "15000"
+
+outputs:
+  mode:
+    description: "Resolved execution mode that ran."
+  branch:
+    description: "Branch name provisioned from base-branch (in 'issue' mode)."
+  version:
+    description: "Published SemVer version without 'v' prefix (in 'release' mode)."
+  tag:
+    description: "Published Git tag name (in 'release' mode, e.g. v1.0.0)."
+  major-tag:
+    description: "Floating major tag updated on stable release (e.g. v1 or v0)."
+  minor-tag:
+    description: "Floating minor tag updated on stable release (e.g. v1.0 or v0.2)."
+  release-url:
+    description: "HTML URL of the created GitHub Release (in 'release' mode)."
+
+runs:
+  using: "node24"
+  main: "src/main.mjs"
